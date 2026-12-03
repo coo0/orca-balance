@@ -1,7 +1,7 @@
 import type { OrcaWorkerApi } from 'orca/worker'
-import { defaultRefresh, defaultTimeout, slots, usageFields, type Account, type Preview, type Result, type SaveAccount } from './protocol.ts'
+import { defaultRefresh, defaultTimeout, slots, upgradeUsagePreset, usageFields, type Account, type Preview, type Result, type SaveAccount } from './protocol.ts'
 import { loading, normalizeBase, queryBalance, unavailable, type Reading } from './balance.ts'
-import { footer, statusLine } from './usage.ts'
+import { footer, queryUsage, statusLine } from './usage.ts'
 
 const timers = new Map<number, ReturnType<typeof setInterval>>()
 export function deactivate() {
@@ -10,18 +10,20 @@ export function deactivate() {
 }
 export default async function activate(orca: OrcaWorkerApi) {
   const stored = await orca.storage.get('accounts')
-  let accounts: Account[] = Array.isArray(stored) ? stored as Account[] : []
+  let accounts: Account[] = Array.isArray(stored) ? (stored as Account[]).map(upgradeUsagePreset) : []
   const readings = new Map<number, Reading>()
+  const lastSuccess = new Map<number, Reading>()
   const pending = new WeakMap<Account, Promise<void>>()
   let edits = Promise.resolve()
 
   function draw(slot: number) {
     const id = `balance-${slot}`
     const account = accounts.find(a => a.slot === slot)
-    const reading = readings.get(slot) ?? (account?.refreshMinutes === 0 && !pending.has(account)
+    const reading: Reading = readings.get(slot) ?? (account?.refreshMinutes === 0 && !pending.has(account)
       ? { text: '待查询', detail: '自动刷新已关闭', tone: 'neutral' } : loading)
+    const suffix = reading.stale ? ' · 刷新失败' : ''
     const item = account ? {
-      id, visible: true, text: footer(account, reading), tone: reading.tone,
+      id, visible: true, text: statusLine(footer(account, reading), 64 - suffix.length) + suffix, tone: reading.tone,
       tooltip: statusLine(`${account.name} · ${reading.detail} · 点击刷新`, 256)
     } : { id, visible: false }
     // Status updates can be refused while the desktop is unavailable. Retry on the next tick.
@@ -39,13 +41,24 @@ export default async function activate(orca: OrcaWorkerApi) {
     try {
       const key = await storedKey(account)
       if (!accounts.includes(account)) return
-      reading = key ? await queryBalance(account, key) : unavailable('请重新输入 API Key')
+      reading = !key ? unavailable('请重新输入 API Key')
+        : await (account.provider === 'script' ? queryUsage(account, key) : queryBalance(account, key))
     } catch {
       reading = unavailable('无法读取账号密钥')
     }
     if (!accounts.includes(account)) return
-    readings.set(account.slot, reading)
-    await draw(account.slot)
+    const { slot } = account
+    if (reading.updatedAt) lastSuccess.set(slot, reading)
+    if (reading.retryable) {
+      const previous = lastSuccess.get(slot)
+      const failure = `本次刷新失败：${reading.detail}`
+      reading = previous ? {
+        ...previous, stale: true, tone: 'warning',
+        detail: `上次成功于 ${previous.updatedAt} · ${failure}${previous.warning ? ` · ${previous.warning}` : ''}`
+      } : { ...reading, detail: failure }
+    }
+    readings.set(slot, reading)
+    await draw(slot)
   }
 
   function refresh(account: Account) {
@@ -81,7 +94,7 @@ export default async function activate(orca: OrcaWorkerApi) {
     return result
   }
 
-  async function commit(next: Account[], id: string, secret?: string | null) {
+  async function commit(next: Account[], id: string, secret?: string | null, resetSlot?: number) {
     let previous: string | null = null
     if (secret !== undefined) {
       previous = await orca.secrets.get(id)
@@ -98,6 +111,10 @@ export default async function activate(orca: OrcaWorkerApi) {
       throw error
     }
     accounts = next
+    if (resetSlot !== undefined) {
+      readings.delete(resetSlot)
+      lastSuccess.delete(resetSlot)
+    }
     orca.panels.post('accounts.changed', accounts)
     schedule()
   }
@@ -131,7 +148,7 @@ export default async function activate(orca: OrcaWorkerApi) {
       account.script = input.script
       account.template = template
     }
-    return { account, key, prior }
+    return { account: upgradeUsagePreset(account), key, prior }
   }
 
   async function save(input: SaveAccount): Promise<Result> {
@@ -142,11 +159,10 @@ export default async function activate(orca: OrcaWorkerApi) {
     const secret = key || (prior ? await storedKey(prior) : undefined)
     if (secret && [account.script, account.template, account.name, baseUrl].some(s => s?.includes(secret))) return { error: '公开配置中含有 API Key，请用 {{apiKey}} 占位符。' }
     const next = [...accounts.filter(a => a.id !== id), account].sort((a, b) => a.slot - b.slot)
-    await commit(next, id, key ? JSON.stringify({ baseUrl, key }) : undefined)
-    const queryChanged = key || provider !== prior?.provider || baseUrl !== prior?.baseUrl || account.script !== prior?.script || account.timeoutSeconds !== prior?.timeoutSeconds
-    if (queryChanged) readings.delete(slot)
+    const queryChanged = key || provider !== prior?.provider || baseUrl !== prior?.baseUrl || account.script !== prior?.script
+    await commit(next, id, key ? JSON.stringify({ baseUrl, key }) : undefined, queryChanged ? slot : undefined)
     await draw(slot)
-    if (account.refreshMinutes !== 0 && (queryChanged || !readings.has(slot) || (prior && pending.has(prior)))) void refresh(account)
+    if (account.refreshMinutes !== 0 && (queryChanged || !readings.has(slot) || account.timeoutSeconds !== prior?.timeoutSeconds || (prior && pending.has(prior)))) void refresh(account)
     return { accounts }
   }
 
@@ -158,8 +174,8 @@ export default async function activate(orca: OrcaWorkerApi) {
       const key = data.key || (prior && await storedKey(prior))
       if (!key) return { error: '请重新输入 API Key。' }
       if ([account.script, account.template, account.name, account.baseUrl].some(s => s?.includes(key))) return { error: '公开配置中含有 API Key，请用 {{apiKey}} 占位符。' }
-      const reading = await queryBalance(account, key)
-      if (reading.tone === 'warning' && !reading.fields) return { error: reading.detail }
+      const reading = await (account.provider === 'script' ? queryUsage(account, key) : queryBalance(account, key))
+      if (!reading.updatedAt && reading.tone === 'warning' && !reading.fields) return { error: reading.detail }
       return { ...(reading.fields && { fields: reading.fields }), footer: footer(account, reading), detail: reading.detail }
     } catch { return { error: '试查失败，请检查草稿和密钥。' } }
   })
@@ -168,8 +184,7 @@ export default async function activate(orca: OrcaWorkerApi) {
   orca.panels.handle('accounts.remove', ({ id }) => edit(async () => {
     const prior = accounts.find(a => a.id === id)
     if (prior) {
-      await commit(accounts.filter(a => a.id !== id), id, null)
-      readings.delete(prior.slot)
+      await commit(accounts.filter(a => a.id !== id), id, null, prior.slot)
       await draw(prior.slot)
     }
     return { accounts }

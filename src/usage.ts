@@ -1,6 +1,6 @@
-import { defaultTimeout, usageFields, weekTemplate, type Account, type Usage } from './protocol.ts'
+import { defaultTimeout, sub2apiScript, usageFields, weekTemplate, type Account, type Usage } from './protocol.ts'
 import { runUsageScript } from './sandbox.mjs'
-import type { Reading } from './balance.ts'
+import { RequestError, unavailable, updated, type Reading } from './balance.ts'
 
 class UsageError extends Error {}
 const dollars = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', useGrouping: false })
@@ -17,7 +17,7 @@ export function statusLine(value: string, maxLength: number): string {
 
 export function footer(account: Account, reading: Reading): string {
   const fields = reading.fields
-  if (!fields) return statusLine(`${account.name} ${reading.text}`, 64)
+  if (reading.text || !fields) return statusLine(`${account.name} ${reading.text}`, 64)
   const text = (account.template ?? weekTemplate).replace(/{{(\w+)}}/g, (_, name: keyof Usage | 'name') => {
     if (name === 'name') return account.name
     const value = fields[name]
@@ -48,9 +48,9 @@ function extractFields(raw: unknown): Usage {
   return fields
 }
 
-async function readResponse(response: Response): Promise<unknown> {
+async function readResponse(response: Response, signal: AbortSignal): Promise<unknown> {
   if (!response.ok) {
-    await response.body?.cancel()
+    await response.body?.cancel().catch(() => {})
     throw new UsageError(`HTTP ${response.status}`)
   }
   const reader = response.body?.getReader()
@@ -59,7 +59,7 @@ async function readResponse(response: Response): Promise<unknown> {
   let text = '', size = 0
   try {
     while (true) {
-      const { value, done } = await reader.read()
+      const { value, done } = await reader.read().catch(() => { throw new RequestError(signal) })
       if (done) break
       size += value.byteLength
       if (size > maxResponse) throw new UsageError('响应超过 256 KiB')
@@ -114,7 +114,8 @@ async function send(account: Account, key: string, raw: unknown, privateValues: 
   }
   const signal = AbortSignal.timeout((account.timeoutSeconds ?? defaultTimeout) * 1000)
   const response = await fetch(target.href, { method, headers, body, signal, redirect: 'error', credentials: 'omit' })
-  return JSON.stringify(sanitized(await readResponse(response), privateValues))
+    .catch(() => { throw new RequestError(signal) })
+  return JSON.stringify(sanitized(await readResponse(response, signal), privateValues))
 }
 
 export async function queryUsage(account: Account, key: string): Promise<Reading> {
@@ -122,14 +123,16 @@ export async function queryUsage(account: Account, key: string): Promise<Reading
     const privateValues = [key, encodeURIComponent(key)]
     const raw = await runUsageScript(account.script!, async descriptor => {
       try { return await send(account, key, descriptor, privateValues) } catch (error) {
-        if (error instanceof UsageError) throw error
+        if (error instanceof UsageError || error instanceof RequestError) throw error
         throw new UsageError('请求失败，请检查地址、响应格式、网络和超时设置')
       }
     })
     const fields = extractFields(sanitized(raw, privateValues))
-    const invalid = fields.isValid === false
-    return { fields, text: '', tone: invalid ? 'warning' : 'neutral', detail: invalid ? fields.invalidMessage || '账号无效' : `更新于 ${new Date().toLocaleTimeString()}` }
+    if (fields.isValid !== false) return updated({ fields, text: '' })
+    const detail = fields.invalidMessage || '账号无效'
+    return { fields, text: account.script === sub2apiScript ? detail : '', tone: 'warning', detail }
   } catch (error) {
-    return { text: '不可用', tone: 'warning', detail: error instanceof UsageError ? error.message : '用量脚本异常、返回格式有误或超出资源限制' }
+    if (error instanceof RequestError) return unavailable(error.message, true)
+    return unavailable(error instanceof UsageError ? error.message : '用量脚本异常、返回格式有误或超出资源限制')
   }
 }

@@ -1,6 +1,6 @@
 # Orca 多账号余额
 
-版本 0.2.0。最多可配置 8 个账号，每个账号占一个桌面状态栏位置。点击账号即可手动刷新，悬停可查看更新时间或错误原因。DeepSeek 和兼容网关沿用已有账号、密钥和显示规则。已有的 `pp` 账号会继续使用保存的模式，切换到自定义脚本需要在面板中明确选择并保存。
+版本 0.2.1。最多可配置 8 个账号，每个账号占一个桌面状态栏位置。点击账号即可手动刷新，悬停可查看更新时间或错误原因。网络故障或超时时，底栏保留该账号上次成功的读数并标记「刷新失败」，悬停可查看上次成功时间和本次失败原因。更换密钥、供应商或查询地址会清除旧读数。已有的 `pp` 账号会继续使用保存的模式，切换到自定义脚本需要在面板中明确选择并保存。
 
 ## 配置和试查
 
@@ -19,7 +19,7 @@
 | `{{name}} {{used}}/{{total}}` | `pp $0.00/$2203.98` |
 | `{{name}} {{remaining}}` | `pp $2203.98` |
 
-美元值保留两位小数并省略千分位。缺失值显示为 `—`，零值正常显示。预览和真实底栏都使用 Orca 的 64 个 UTF-16 码元限制，过长文字以 `…` 结尾，可在面板提取结果中查看完整字段。
+美元值保留两位小数并省略千分位。单个周字段缺失时显示 `—`，两个周字段均缺失时提示「接口未返回周额度」，零值正常显示。预览和真实底栏都使用 Orca 的 64 个 UTF-16 码元限制，过长文字以 `…` 结尾，可在面板提取结果中查看完整字段。
 
 ### 自定义请求与字段
 
@@ -60,7 +60,7 @@
 
 | 类型 | GET 路径 | 显示值 |
 | --- | --- | --- |
-| DeepSeek | `/user/balance` | `balance_infos[].total_balance` 和 `currency`，优先 CNY，其次首行，例如 `开发团队 18.75 CNY` |
+| DeepSeek | `/user/balance` | `balance_infos[].total_balance` 和 `currency`，优先 CNY，其次首行，例如 `开发团队 18.75 CNY`。账户不可用时仍显示接口返回的有效余额和「账户不可用」 |
 | 兼容网关 | `/v1/usage` | `quota.unit` 为 `USD` 且 `quota.used`、`quota.limit` 有效时显示已用/上限。适用于 `mode` 为 `quota_limited` 或省略的响应 |
 | 兼容网关余额 | `/v1/usage` | 取 `remaining`、`unit`，缺省单位为 USD。例如 `pp $2203.98` |
 
@@ -70,7 +70,7 @@ DeepSeek 默认基础地址为 `https://api.deepseek.com`。兼容网关地址�
 
 在插件目录运行 `orca plugin inspect . --json` 可查看权限和内容指纹。插件使用 `trusted-worker`，Node worker 以当前系统用户身份运行。`storage:own` 用于账号配置，`secrets:own` 用于账号密钥。插件注册一个原生组件面板、8 个刷新命令和 8 个状态栏位置。
 
-首次安装运行 `orca plugin install . --json`。如果之前从同一目录安装，运行 `orca plugin update local.pi-powerline-footer-balance --json` 可将本地副本更新至 0.2.0。如 Orca 返回 `approval_required`，核对权限并使用其返回的指纹。安装后通过右侧栏或 `orca plugin open local.pi-powerline-footer-balance --json` 打开面板。
+首次安装运行 `orca plugin install . --json`。如果之前从同一目录安装，运行 `orca plugin update local.pi-powerline-footer-balance --json` 可将本地副本更新至 0.2.1。如 Orca 返回 `approval_required`，核对权限并使用其返回的指纹。安装后通过右侧栏或 `orca plugin open local.pi-powerline-footer-balance --json` 打开面板。
 
 ## 验证
 

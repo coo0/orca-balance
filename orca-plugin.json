@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "pi-powerline-footer-balance",
   "name": "多账号余额",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "按账号查询 DeepSeek、兼容网关或自定义脚本用量，并在 Orca 状态栏显示。",
   "engines": { "orca": ">=1.4.248" },
   "execution": "trusted-worker",

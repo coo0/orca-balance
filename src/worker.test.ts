@@ -4,9 +4,11 @@ import { type Account, type SaveAccount } from './protocol'
 
 const originalFetch = globalThis.fetch
 const originalInterval = globalThis.setInterval
+const originalLocaleString = Date.prototype.toLocaleString
 afterEach(() => {
   globalThis.fetch = originalFetch
   globalThis.setInterval = originalInterval
+  Date.prototype.toLocaleString = originalLocaleString
   main.deactivate()
 })
 const gateway: SaveAccount = { name: '项目甲', provider: 'gateway', baseUrl: 'https://gateway.invalid/sub/v1/', key: 'Bearer mock-gateway' }
@@ -44,7 +46,7 @@ test('refreshes each account at startup, by click and by timer, with isolated er
   const worker = await mountWorker(main, { host })
   await worker.command('refresh.1')
   await worker.command('refresh.2')
-  assert.equal(status(host, 1)?.text, '开发团队 0 CNY')
+  assert.equal(status(host, 1)?.text, '开发团队 0.00 CNY')
   assert.equal(status(host, 2)?.text, '项目甲 不可用')
   assert.match(status(host, 2)?.tooltip ?? '', /HTTP 401/)
   assert.equal(status(host, 3)?.visible, false)
@@ -57,6 +59,110 @@ test('refreshes each account at startup, by click and by timer, with isolated er
   await tick()
   assert.equal(requests.length, before + 3)
   assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('shows a DeepSeek balance and account availability independently', async () => {
+  let isAvailable = false
+  let amount = '12.30'
+  globalThis.fetch = async () => Response.json({ is_available: isAvailable, balance_infos: [{ currency: 'CNY', total_balance: amount }] })
+  const host = mockHost()
+  const worker = await mountWorker(main, { host })
+  const draft = { ...deepseek, refreshMinutes: 0 }
+  await worker.request('accounts.save', draft)
+  await worker.command('refresh.1')
+  assert.equal(status(host, 1)?.text, '开发团队 12.30 CNY · 账户不可用')
+  assert.equal(status(host, 1)?.tone, 'warning')
+  assert.match(status(host, 1)?.tooltip ?? '', /账户不可用/)
+  const preview = await worker.request('accounts.preview', draft)
+  assert('footer' in preview)
+  assert.equal(preview.footer, status(host, 1)?.text)
+
+  isAvailable = true
+  await worker.command('refresh.1')
+  assert.equal(status(host, 1)?.text, '开发团队 12.30 CNY')
+  assert.equal(status(host, 1)?.tone, 'neutral')
+
+  amount = '0.00'
+  await worker.command('refresh.1')
+  assert.equal(status(host, 1)?.text, '开发团队 0.00 CNY')
+  isAvailable = false
+  await worker.command('refresh.1')
+  assert.equal(status(host, 1)?.text, '开发团队 0.00 CNY · 账户不可用')
+  await worker.deactivate()
+})
+
+test('keeps the last successful amount and time through repeat network failures, then recovers', async () => {
+  let time = '2026/12/3 09:00:00'
+  Date.prototype.toLocaleString = () => time
+  let amount: number | undefined
+  globalThis.fetch = async () => {
+    if (amount === undefined) throw new TypeError('simulated offline')
+    return Response.json({ remaining: amount })
+  }
+  const host = mockHost()
+  const worker = await mountWorker(main, { host })
+  const saved = await worker.request('accounts.save', { ...gateway, refreshMinutes: 0 })
+  assert('accounts' in saved)
+  await worker.command('refresh.1')
+  assert.equal(status(host, 1)?.text, '项目甲 不可用')
+  assert.equal(status(host, 1)?.tooltip, '项目甲 · 本次刷新失败：网络请求失败 · 点击刷新')
+
+  amount = 7.25
+  time = '2026/12/3 09:01:00'
+  await worker.command('refresh.1')
+  assert.equal(status(host, 1)?.tooltip, '项目甲 · 更新于 2026/12/3 09:01:00 · 点击刷新')
+
+  amount = undefined
+  time = '2026/12/3 09:02:00'
+  await worker.request('accounts.save', { ...saved.accounts[0], timeoutSeconds: 1 })
+  await worker.command('refresh.1')
+  await worker.command('refresh.1')
+  assert.equal(status(host, 1)?.text, '项目甲 $7.25 · 刷新失败')
+  assert.equal(status(host, 1)?.tone, 'warning')
+  assert.equal(status(host, 1)?.tooltip, '项目甲 · 上次成功于 2026/12/3 09:01:00 · 本次刷新失败：网络请求失败 · 点击刷新')
+
+  amount = 9.50
+  time = '2026/12/3 09:03:00'
+  await worker.command('refresh.1')
+  assert.equal(status(host, 1)?.text, '项目甲 $9.50')
+  assert.equal(status(host, 1)?.tone, 'neutral')
+  assert.equal(status(host, 1)?.tooltip, '项目甲 · 更新于 2026/12/3 09:03:00 · 点击刷新')
+  await worker.deactivate()
+})
+
+test('key and endpoint changes discard the cached amount and ignore pre-switch replies', async () => {
+  const host = mockHost()
+  const worker = await mountWorker(main, { host })
+  const saved = await worker.request('accounts.save', { ...gateway, refreshMinutes: 0 })
+  assert('accounts' in saved)
+  let account = saved.accounts[0]
+  for (const change of [{ key: 'mock-rotated' }, { baseUrl: 'https://new-endpoint.invalid', key: 'mock-new-endpoint' }]) {
+    globalThis.fetch = async () => Response.json({ remaining: 17 })
+    await worker.command('refresh.1')
+    assert.equal(status(host, 1)?.text, '项目甲 $17.00')
+
+    let started!: () => void
+    const start = new Promise<void>(resolve => { started = resolve })
+    let finish!: (response: Response) => void
+    globalThis.fetch = async () => {
+      started()
+      return new Promise(resolve => { finish = resolve })
+    }
+    const pending = worker.command('refresh.1')
+    await start
+    const result = await worker.request('accounts.save', { ...account, ...change })
+    assert('accounts' in result)
+    account = result.accounts[0]
+    assert.equal(status(host, 1)?.text, '项目甲 待查询')
+
+    globalThis.fetch = async () => { throw new TypeError('simulated offline') }
+    await worker.command('refresh.1')
+    finish(Response.json({ remaining: 88 }))
+    await pending
+    assert.equal(status(host, 1)?.text, '项目甲 不可用')
+    assert.equal(status(host, 1)?.tooltip, '项目甲 · 本次刷新失败：网络请求失败 · 点击刷新')
+  }
   await worker.deactivate()
 })
 

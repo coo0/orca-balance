@@ -33,6 +33,16 @@ test('previews Sub2API draft and both templates without writing or changing a li
   week = { weekly_usage_usd: 1.256, weekly_limit_usd: 2203.98 }
   const second = await worker.request('accounts.preview', { ...sample, template: remainingTemplate })
   assert('footer' in second); assert.equal(second.footer, 'pp $2202.72')
+  week = { weekly_usage_usd: 0, weekly_limit_usd: 0 }
+  const zero = await worker.request('accounts.preview', sample)
+  assert('footer' in zero); assert.equal(zero.footer, 'pp $0.00/$0.00')
+  week = {}
+  for (const template of [weekTemplate, remainingTemplate]) {
+    const absent = await worker.request('accounts.preview', { ...sample, template })
+    assert('footer' in absent)
+    assert.equal(absent.footer, 'pp 接口未返回周额度')
+    assert.equal(absent.detail, '接口未返回周额度')
+  }
   week = { weekly_usage_usd: 0 }
   const missing = await worker.request('accounts.preview', sample)
   assert('footer' in missing); assert.equal(missing.footer, 'pp $0.00/—')
@@ -48,6 +58,47 @@ test('previews Sub2API draft and both templates without writing or changing a li
   assert.equal(urls.length, count)
   assert.equal((host.callsOf('statusBar.update').at(-1) as {text:string}).text, 'pp —')
   assert.deepEqual(host.data().secrets, before.secrets)
+  await worker.deactivate()
+})
+
+test('a stored 0.2.0 Sub2API preset shows missing, zero and valid weekly amounts in the status bar', async () => {
+  const legacy = `({
+  request: {
+    url: "/v1/usage",
+    method: "GET",
+    headers: { Authorization: "Bearer {{apiKey}}" }
+  },
+  extractor(response) {
+    const week = response.subscription
+    return {
+      used: week?.weekly_usage_usd,
+      total: week?.weekly_limit_usd,
+      remaining: week?.weekly_usage_usd != null && week?.weekly_limit_usd != null
+        ? week.weekly_limit_usd - week.weekly_usage_usd : undefined,
+      unit: "USD"
+    }
+  }
+})`
+  const account: Account = { id: 'old-preset', slot: 1, name: 'pp', provider: 'script', baseUrl: draft.baseUrl, script: legacy, template: weekTemplate, refreshMinutes: 0 }
+  const host = mockHost({ storage: { accounts: [account] }, secrets: { [account.id]: JSON.stringify({ baseUrl: account.baseUrl, key: draft.key }) } })
+  let week: Record<string, number> | undefined = {}
+  globalThis.fetch = async () => Response.json({ subscription: week })
+  const worker = await mountWorker(main, { host })
+  for (const subscription of [{}, undefined]) {
+    week = subscription
+    await worker.command('refresh.1')
+    const status = host.callsOf('statusBar.update').at(-1) as { text: string; tone: string; tooltip: string }
+    assert.equal(status.text, 'pp 接口未返回周额度')
+    assert.equal(status.tone, 'warning')
+    assert.equal(status.tooltip, 'pp · 接口未返回周额度 · 点击刷新')
+  }
+  for (const [used, limit, label] of [[0, 0, 'pp $0.00/$0.00'], [1.25, 2203.98, 'pp $1.25/$2203.98']] as const) {
+    week = { weekly_usage_usd: used, weekly_limit_usd: limit }
+    await worker.command('refresh.1')
+    const status = host.callsOf('statusBar.update').at(-1) as { text: string; tone: string }
+    assert.equal(status.text, label)
+    assert.equal(status.tone, 'neutral')
+  }
   await worker.deactivate()
 })
 
@@ -87,7 +138,7 @@ test('uses the origin weekly endpoint for a versioned base and preserves explici
   globalThis.fetch = async url => { urls.push(String(url)); return Response.json({}) }
   const versioned = { ...draft, baseUrl: 'https://example.invalid/team/v1/' }
   const weekly = await worker.request('accounts.preview', versioned)
-  assert('footer' in weekly); assert.equal(weekly.footer, 'pp —/—')
+  assert('footer' in weekly); assert.equal(weekly.footer, 'pp 接口未返回周额度')
   const custom = fixture({ ...get, url: '{{baseUrl}}/billing' }, 'return { used: 0, unit: "$" }')
   const sample = await worker.request('accounts.preview', { ...versioned, script: custom })
   assert('footer' in sample); assert.equal(sample.footer, 'pp $0.00/—')
@@ -171,12 +222,27 @@ test('honors configured request timeout, per-account timers and manual refresh a
   assert.equal(urls.length, 2); assert.deepEqual([...timers.keys()], [120000, 300000])
   await timers.get(120000)!(); assert.equal(urls.at(-1), 'https://r1.invalid/v1/usage')
   await worker.command('refresh.1'); assert.equal(urls.at(-1), 'https://r0.invalid/v1/usage')
+  const [manual] = await worker.request('accounts.list')
+  await worker.request('accounts.save', { ...manual, timeoutSeconds: 1 })
+  const updatedStatus = host.callsOf('statusBar.update').at(-1) as { tooltip: string }
+  const lastUpdate = updatedStatus.tooltip.match(/更新于 (.+) · 点击刷新/)?.[1]
+  assert(lastUpdate)
   globalThis.fetch = (_url, init) => new Promise((_resolve, reject) => {
     const hold = setTimeout(() => reject(new Error('timer did not fire')), 2500)
     init!.signal!.addEventListener('abort', () => { clearTimeout(hold); reject(init!.signal!.reason) }, { once: true })
   })
   const start = Date.now()
-  const result = await worker.request('accounts.preview', { ...draft, timeoutSeconds: 1 })
-  assert('error' in result); assert(Date.now() - start < 2400)
+  await worker.command('refresh.1')
+  assert(Date.now() - start < 2400)
+  const stale = host.callsOf('statusBar.update').at(-1) as { text: string; tone: string; tooltip: string }
+  assert.equal(stale.text, 'r0 $0.00/$5.00 · 刷新失败')
+  assert.equal(stale.tone, 'warning')
+  assert.equal(stale.tooltip, `r0 · 上次成功于 ${lastUpdate} · 本次刷新失败：请求超时 · 点击刷新`)
+  globalThis.fetch = async () => Response.json({ subscription: { weekly_usage_usd: 1, weekly_limit_usd: 5 } })
+  await worker.command('refresh.1')
+  const recovered = host.callsOf('statusBar.update').at(-1) as { text: string; tone: string; tooltip: string }
+  assert.equal(recovered.text, 'r0 $1.00/$5.00')
+  assert.equal(recovered.tone, 'neutral')
+  assert.match(recovered.tooltip, /^r0 · 更新于 .+ · 点击刷新$/)
   await worker.deactivate()
 })

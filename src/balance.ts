@@ -1,5 +1,4 @@
 import { defaultTimeout, type Account, type Usage } from './protocol.ts'
-import { queryUsage } from './usage.ts'
 
 export function normalizeBase(input: string, stripVersion = true): string | null {
   try {
@@ -12,10 +11,24 @@ export function normalizeBase(input: string, stripVersion = true): string | null
   }
 }
 
-export type Reading = { text: string; fields?: Usage; detail: string; tone: 'neutral' | 'warning' }
+export type Reading = {
+  text: string; fields?: Usage; detail: string; tone: 'neutral' | 'warning'
+  updatedAt?: string; warning?: string; retryable?: boolean; stale?: boolean
+}
 export const loading: Reading = { text: '…', detail: '正在查询', tone: 'neutral' }
-export function unavailable(detail: string): Reading {
-  return { text: '不可用', detail, tone: 'warning' }
+export function unavailable(detail: string, retryable = false): Reading {
+  return { text: '不可用', detail, tone: 'warning', retryable }
+}
+
+export function updated(value: Pick<Reading, 'text' | 'fields'>, warning?: string): Reading {
+  const updatedAt = new Date().toLocaleString('zh-CN', { hour12: false })
+  return { ...value, updatedAt, warning, detail: warning ? `${warning} · 更新于 ${updatedAt}` : `更新于 ${updatedAt}`, tone: warning ? 'warning' : 'neutral' }
+}
+
+export class RequestError extends Error {
+  constructor(signal: AbortSignal) {
+    super(signal.aborted ? '请求超时' : '网络请求失败')
+  }
 }
 
 const dollars = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', useGrouping: false })
@@ -25,28 +38,28 @@ function amountOf(raw: unknown): number {
   return typeof raw === 'string' && /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(raw.trim()) ? Number(raw) : NaN
 }
 
-function updated(text: string, key: string): Reading {
+function balanceReading(text: string, key: string, warning?: string): Reading {
   if (text.includes(key)) return unavailable('响应含有密钥回显')
-  return { text, detail: `更新于 ${new Date().toLocaleTimeString()}`, tone: 'neutral' }
+  return updated({ text: warning ? `${text} · ${warning}` : text }, warning)
 }
 
 export async function queryBalance(account: Account, key: string): Promise<Reading> {
-  if (account.provider === 'script') return queryUsage(account, key)
   const deepseek = account.provider === 'deepseek'
   const endpoint = account.baseUrl + (deepseek ? '/user/balance' : '/v1/usage')
+  const signal = AbortSignal.timeout((account.timeoutSeconds ?? defaultTimeout) * 1000)
   try {
     const response = await fetch(endpoint, {
       headers: { Accept: 'application/json', Authorization: `Bearer ${key}` },
-      signal: AbortSignal.timeout((account.timeoutSeconds ?? defaultTimeout) * 1000), redirect: 'error'
+      signal, redirect: 'error'
     })
     if (!response.ok) return unavailable(`HTTP ${response.status}`)
-    const body = await response.json()
+    const body = JSON.parse(await response.text())
     const quota = !deepseek && (body?.mode === 'quota_limited' || body?.mode === undefined) ? body?.quota : undefined
     if (typeof quota?.unit === 'string' && quota.unit.toUpperCase() === 'USD') {
       const used = amountOf(quota.used)
       const limit = amountOf(quota.limit)
       if (Number.isFinite(used) && used >= 0 && Number.isFinite(limit) && limit > 0) {
-        return updated(`${dollars.format(used)}/${dollars.format(limit)}`, key)
+        return balanceReading(`${dollars.format(used)}/${dollars.format(limit)}`, key)
       }
     }
 
@@ -58,10 +71,11 @@ export async function queryBalance(account: Account, key: string): Promise<Readi
     if (typeof unit !== 'string' || !/^[\p{L}\p{N}_%-]{1,16}$/u.test(unit)) return unavailable('响应的单位无效')
     if (unit.includes(key)) return unavailable('响应含有密钥回显')
     const currency = unit.toUpperCase()
-    if (!deepseek && currency === 'USD') return updated(dollars.format(amount), key)
-    const text = `${amount.toLocaleString('zh-CN', { maximumFractionDigits: 8 })} ${currency}`
-    return updated(text, key)
-  } catch {
-    return unavailable('请求失败，请检查地址、网络和密钥')
+    if (!deepseek && currency === 'USD') return balanceReading(dollars.format(amount), key)
+    const text = `${amount.toLocaleString('zh-CN', { minimumFractionDigits: deepseek ? 2 : 0, maximumFractionDigits: 8 })} ${currency}`
+    return balanceReading(text, key, deepseek && body.is_available === false ? '账户不可用' : undefined)
+  } catch (error) {
+    if (error instanceof SyntaxError) return unavailable('响应格式无效')
+    return unavailable(new RequestError(signal).message, true)
   }
 }

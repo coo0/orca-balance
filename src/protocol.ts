@@ -5,7 +5,7 @@ export const usageFields = ['isValid', 'invalidMessage', 'remaining', 'unit', 'p
 export type Usage = { isValid?: boolean; invalidMessage?: string; remaining?: number; unit?: string; planName?: string; total?: number; used?: number; extra?: string }
 export const weekTemplate = '{{name}} {{used}}/{{total}}'
 export const remainingTemplate = '{{name}} {{remaining}}'
-export const sub2apiScript = `({
+const legacySub2apiScript = `({
   request: {
     url: "/v1/usage",
     method: "GET",
@@ -22,9 +22,16 @@ export const sub2apiScript = `({
     }
   }
 })`
+export const sub2apiScript = legacySub2apiScript.replace('    const week = response.subscription', `    const week = response?.subscription
+    if (week?.weekly_usage_usd == null && week?.weekly_limit_usd == null) {
+      return { isValid: false, invalidMessage: "接口未返回周额度" }
+    }`)
 export type Account = {
   id: string; slot: number; name: string; provider: 'deepseek' | 'gateway' | 'script'; baseUrl: string
   script?: string; template?: string; timeoutSeconds?: number; refreshMinutes?: number
+}
+export function upgradeUsagePreset(account: Account): Account {
+  return account.provider === 'script' && account.script === legacySub2apiScript ? { ...account, script: sub2apiScript } : account
 }
 export type SaveAccount = Omit<Account, 'id' | 'slot'> & { id?: string; key?: string }
 export type Result = { accounts: Account[] } | { error: string }
