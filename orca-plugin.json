@@ -1,0 +1,35 @@
+{
+  "manifestVersion": 2,
+  "id": "pi-powerline-footer-balance",
+  "name": "多账号余额",
+  "version": "0.2.0",
+  "description": "按账号查询 DeepSeek、兼容网关或自定义脚本用量，并在 Orca 状态栏显示。",
+  "engines": { "orca": ">=1.4.248" },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [{ "kind": "storage:own" }, { "kind": "secrets:own" }],
+  "contributes": {
+    "panels": [{ "id": "pi-powerline-footer-balance", "title": "余额账号", "icon": "settings", "entry": "src/panel.tsx", "ui": "components" }],
+    "commands": [
+      { "id": "refresh.1", "title": "刷新余额账号 1" },
+      { "id": "refresh.2", "title": "刷新余额账号 2" },
+      { "id": "refresh.3", "title": "刷新余额账号 3" },
+      { "id": "refresh.4", "title": "刷新余额账号 4" },
+      { "id": "refresh.5", "title": "刷新余额账号 5" },
+      { "id": "refresh.6", "title": "刷新余额账号 6" },
+      { "id": "refresh.7", "title": "刷新余额账号 7" },
+      { "id": "refresh.8", "title": "刷新余额账号 8" }
+    ],
+    "statusBarItems": [
+      { "id": "balance-1", "command": "refresh.1" },
+      { "id": "balance-2", "command": "refresh.2" },
+      { "id": "balance-3", "command": "refresh.3" },
+      { "id": "balance-4", "command": "refresh.4" },
+      { "id": "balance-5", "command": "refresh.5" },
+      { "id": "balance-6", "command": "refresh.6" },
+      { "id": "balance-7", "command": "refresh.7" },
+      { "id": "balance-8", "command": "refresh.8" }
+    ]
+  }
+}
